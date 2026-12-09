@@ -1,15 +1,15 @@
 // buyflow-breakout: a deterministic paper-trading bot for the make.fun
 // pump.fun 6h replay (agent-fun/replay/v2).
 //
-// Idea, written from scratch for this entry: ride only the coins whose
-// tape already proves buyers are in control, then exit mechanically.
-//   * Entry: a fresh coin (seen within ~16 min) whose trades are at least
-//     60% buys by SOL volume, whose price is already up 10-60% from where
-//     we first saw it, and whose curve holds real SOL (traction). One
-//     small stake per coin, at most 5 open at once, so the bot cycles
-//     through many coins instead of betting the book on one.
-//   * Exit: a ladder — sell half at +35%, the rest at +70% — with a hard
-//     stop at -10%, a trailing stop once a winner is up 25% (sell if it
+// Idea, written from scratch for this entry: buy the dip in an uptrend,
+// never the spike. A coin that already ran up, then pulled back 30-50%
+// from its peak while buyers still dominate its tape (at least 60% of SOL
+// volume is buys), is a better buy than a coin bought hot off its lows:
+// the pullback gives back the over-extension while the buy flow says
+// demand is still there. One small stake per coin, at most 5 open at once,
+// so the bot cycles through many coins instead of betting the book on one.
+//   * Exit: a ladder — sell half at +30%, the rest at +60% — with a hard
+//     stop at -12%, a trailing stop once a winner is up 20% (sell if it
 //     gives back 8% from its peak), and a time-box that flattens any
 //     position still open after ~72 minutes so the slot is freed for a
 //     fresher coin. A winner up 20% with buyers still in control gets one
@@ -24,6 +24,11 @@
 // pyramid add, and — the real defect — exits now skip any mint with a sell
 // already in flight, because v1 re-sent the same sell on every batch until
 // its fill landed 2 slots later, wasting orders on rejections.
+// v2 graded -2.212 SOL (win rate 19.6%): buying the spike was the problem —
+// the wider targets were rarely reached and the tighter stop fired often.
+// v3 therefore replaces the entry thesis entirely: buy the 30-50% pullback
+// off the peak instead of the +10% breakout, keeping the v2 exits (ladder
+// retuned to +30%/+60%, stop back to -12%) and the pending-sell guard.
 //
 // Strategy state lives in plain Maps keyed by mint; the SDK's BotState
 // supplies cash, positions, curves and caps.
@@ -45,17 +50,18 @@ const BUY_SLIPPAGE_BPS = 1000; // 10%: buys must land, a rejected buy loses the 
 const SELL_SLIPPAGE_BPS = 1000; // 10%: exits must land too
 
 const MIN_TRADES = 10; // tape needs a minimum sample before we trust it
-const MIN_BUY_SHARE_PCT = 65; // buys must be >= 65% of SOL volume
-const MIN_GAIN_PCT = 10; // price already up >= 10% from first sight
-const MAX_GAIN_PCT = 40; // ... but not more than 40% (no chasing tops)
+const MIN_BUY_SHARE_PCT = 60; // buys must be >= 60% of SOL volume
+const MIN_DIP_PCT = 30; // price pulled back >= 30% from its observed peak
+const MAX_DIP_PCT = 50; // ... but not more than 50% (not a dead coin)
+const MIN_UPTREND_PCT = 5; // ... while still >= 5% above where first seen
 const MIN_REAL_SOL = 5n * LAMPORTS_PER_SOL; // curve must hold >= 5 real SOL
-const MAX_ENTRY_AGE_SLOTS = 2400; // decide within ~16 min of first sight
+const MAX_ENTRY_AGE_SLOTS = 4800; // decide within ~32 min of first sight
 const MAX_HOLD_SLOTS = 10800; // flatten after ~72 min no matter what
 
-const TP_HALF_PCT = 35; // sell half the position here
-const TP_FULL_PCT = 70; // sell the rest here
-const STOP_PCT = 10; // hard stop
-const TRAIL_ARM_PCT = 25; // trailing stop arms once up this much
+const TP_HALF_PCT = 30; // sell half the position here
+const TP_FULL_PCT = 60; // sell the rest here
+const STOP_PCT = 12; // hard stop
+const TRAIL_ARM_PCT = 20; // trailing stop arms once up this much
 const TRAIL_GIVEBACK_PCT = 8; // ... then sell if price falls this far off its peak
 const ADD_GAIN_PCT = 20; // pyramid: add once when a winner is up this much
 
@@ -66,6 +72,7 @@ const PRICE_SCALE = 1_000_000n;
 interface Tape {
   firstSlot: number;
   firstPrice: bigint; // scaled price at first sight (0n = unknown yet)
+  peakPrice: bigint; // scaled peak price observed since first sight
   buyVol: bigint; // lamports of buy-side TradeEvent volume
   sellVol: bigint; // lamports of sell-side TradeEvent volume
   trades: number;
@@ -114,6 +121,7 @@ export function createStrategy() {
           tapes.set(e.mint, {
             firstSlot: e.slot,
             firstPrice: 0n,
+            peakPrice: 0n,
             buyVol: 0n,
             sellVol: 0n,
             trades: 0,
@@ -127,6 +135,7 @@ export function createStrategy() {
           tape = {
             firstSlot: e.slot,
             firstPrice: 0n,
+            peakPrice: 0n,
             buyVol: 0n,
             sellVol: 0n,
             trades: 0,
@@ -139,8 +148,10 @@ export function createStrategy() {
         if (e.is_buy) tape.buyVol += BigInt(e.sol_amount);
         else tape.sellVol += BigInt(e.sol_amount);
         const curve = state.curves.get(e.mint);
-        if (curve !== undefined && tape.firstPrice === 0n) {
-          tape.firstPrice = priceOf(curve);
+        if (curve !== undefined) {
+          const price = priceOf(curve);
+          if (tape.firstPrice === 0n) tape.firstPrice = price;
+          if (price > tape.peakPrice) tape.peakPrice = price;
         }
       } else if (e.event === 'CompleteEvent') {
         // Curve migrated: never enter; any tape here is dead.
@@ -246,7 +257,8 @@ export function createStrategy() {
       }
     }
 
-    // --- entries: fresh coins whose tape already proves buyers in control.
+    // --- entries: coins that ran up, pulled back 30-50% off their peak,
+    // and still have buyers dominating the tape.
     let slots = caps.max_open_positions - state.committedPositionCount();
     for (const [mint, tape] of tapes) {
       if (orders.length >= caps.max_orders_per_batch) break;
@@ -258,7 +270,7 @@ export function createStrategy() {
       }
       const age = state.slot - tape.firstSlot;
       if (age > MAX_ENTRY_AGE_SLOTS) {
-        tape.decided = true; // too old: momentum window passed, skip for good
+        tape.decided = true; // too old: entry window passed, skip for good
         continue;
       }
       if (tape.trades < MIN_TRADES) continue;
@@ -267,10 +279,14 @@ export function createStrategy() {
       if ((tape.buyVol * 100n) / volume < BigInt(MIN_BUY_SHARE_PCT)) continue;
       if (curve.real_quote_reserves < MIN_REAL_SOL) continue;
       const price = priceOf(curve);
-      if (price === 0n || tape.firstPrice === 0n) continue;
-      if (!atLeastPct(price, tape.firstPrice, MIN_GAIN_PCT)) continue;
-      if (atLeastPct(price, tape.firstPrice, MAX_GAIN_PCT)) {
-        tape.decided = true; // already ran too far: chasing the top, skip
+      if (price === 0n || tape.firstPrice === 0n || tape.peakPrice === 0n) continue;
+      // Uptrend context: still above where first seen.
+      if (!atLeastPct(price, tape.firstPrice, MIN_UPTREND_PCT)) continue;
+      // The dip: at least 30% off the peak...
+      if (!atMostPct(price, tape.peakPrice, MIN_DIP_PCT)) continue;
+      // ...but not more than 50% (a dead coin, not a dip).
+      if (atMostPct(price, tape.peakPrice, MAX_DIP_PCT)) {
+        tape.decided = true;
         continue;
       }
       const cap = state.maxBuyLamports(mint);
