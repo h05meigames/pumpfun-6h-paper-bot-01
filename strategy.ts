@@ -8,14 +8,22 @@
 //     we first saw it, and whose curve holds real SOL (traction). One
 //     small stake per coin, at most 5 open at once, so the bot cycles
 //     through many coins instead of betting the book on one.
-//   * Exit: a ladder — sell half at +25%, the rest at +50% — with a hard
-//     stop at -12%, a trailing stop once a winner is up 18% (sell if it
+//   * Exit: a ladder — sell half at +35%, the rest at +70% — with a hard
+//     stop at -10%, a trailing stop once a winner is up 25% (sell if it
 //     gives back 8% from its peak), and a time-box that flattens any
 //     position still open after ~72 minutes so the slot is freed for a
-//     fresher coin.
+//     fresher coin. A winner up 20% with buyers still in control gets one
+//     pyramid add of 0.06 SOL, so the book concentrates into what works.
 //   * Every number is a fixed constant, every calculation is integer
 //     (bigint) math, and nothing reads the clock, the environment or
 //     Math.random, so two runs produce byte-identical action logs.
+//
+// v2 revision (after grade-local v1: -1.509 SOL, 30% win rate, 162 rejected
+// fills): entries tightened (65% buy share, >= 10 trades, gain capped at
+// +40%, >= 5 real SOL), exits widened (TP +35%/+70%, stop -10%), one
+// pyramid add, and — the real defect — exits now skip any mint with a sell
+// already in flight, because v1 re-sent the same sell on every batch until
+// its fill landed 2 slots later, wasting orders on rejections.
 //
 // Strategy state lives in plain Maps keyed by mint; the SDK's BotState
 // supplies cash, positions, curves and caps.
@@ -31,23 +39,25 @@ import {
 
 // ------------------------------------------------------------------ tuning
 const STAKE_LAMPORTS = (LAMPORTS_PER_SOL * 12n) / 100n; // 0.12 SOL per entry
+const ADD_LAMPORTS = (LAMPORTS_PER_SOL * 6n) / 100n; // 0.06 SOL for one pyramid add
 const MIN_BUY_LAMPORTS = LAMPORTS_PER_SOL / 100n; // 0.01 SOL (guardrail floor)
 const BUY_SLIPPAGE_BPS = 1000; // 10%: buys must land, a rejected buy loses the coin
 const SELL_SLIPPAGE_BPS = 1000; // 10%: exits must land too
 
-const MIN_TRADES = 8; // tape needs a minimum sample before we trust it
-const MIN_BUY_SHARE_PCT = 60; // buys must be >= 60% of SOL volume
+const MIN_TRADES = 10; // tape needs a minimum sample before we trust it
+const MIN_BUY_SHARE_PCT = 65; // buys must be >= 65% of SOL volume
 const MIN_GAIN_PCT = 10; // price already up >= 10% from first sight
-const MAX_GAIN_PCT = 60; // ... but not more than 60% (no chasing tops)
-const MIN_REAL_SOL = 3n * LAMPORTS_PER_SOL; // curve must hold >= 3 real SOL
+const MAX_GAIN_PCT = 40; // ... but not more than 40% (no chasing tops)
+const MIN_REAL_SOL = 5n * LAMPORTS_PER_SOL; // curve must hold >= 5 real SOL
 const MAX_ENTRY_AGE_SLOTS = 2400; // decide within ~16 min of first sight
 const MAX_HOLD_SLOTS = 10800; // flatten after ~72 min no matter what
 
-const TP_HALF_PCT = 25; // sell half the position here
-const TP_FULL_PCT = 50; // sell the rest here
-const STOP_PCT = 12; // hard stop
-const TRAIL_ARM_PCT = 18; // trailing stop arms once up this much
+const TP_HALF_PCT = 35; // sell half the position here
+const TP_FULL_PCT = 70; // sell the rest here
+const STOP_PCT = 10; // hard stop
+const TRAIL_ARM_PCT = 25; // trailing stop arms once up this much
 const TRAIL_GIVEBACK_PCT = 8; // ... then sell if price falls this far off its peak
+const ADD_GAIN_PCT = 20; // pyramid: add once when a winner is up this much
 
 /** Price scale: SOL per token, multiplied by PRICE_SCALE (integer math only). */
 const PRICE_SCALE = 1_000_000n;
@@ -64,10 +74,11 @@ interface Tape {
 }
 
 interface Held {
-  entryPrice: bigint; // scaled price from cost / tokens at first sight of the position
+  entryPrice: bigint; // scaled average cost (cost / tokens, refreshed each batch)
   peakPrice: bigint; // scaled peak since entry
   buySlot: number; // slot the position first appeared
   stage: number; // 0 = whole, 1 = half sold at TP_HALF
+  added: boolean; // pyramid add already sent for this position
 }
 
 /** Scaled price of a curve: virtual SOL per virtual token. 0n when unpriced. */
@@ -138,13 +149,17 @@ export function createStrategy() {
       }
     }
 
-    // --- learn entry prices for positions we hold (first sight of each).
+    // --- learn entry prices for positions we hold (first sight of each),
+    // and refresh the average cost every batch (a pyramid add moves it).
     for (const [mint, pos] of state.positions) {
-      if (!held.has(mint)) {
-        const cost = pos.cost_lamports;
-        const tokens = pos.token_amount;
-        const entry = tokens > 0n ? (cost * PRICE_SCALE) / tokens : 0n;
-        held.set(mint, { entryPrice: entry, peakPrice: entry, buySlot: state.slot, stage: 0 });
+      const cost = pos.cost_lamports;
+      const tokens = pos.token_amount;
+      const entry = tokens > 0n ? (cost * PRICE_SCALE) / tokens : 0n;
+      const rec = held.get(mint);
+      if (rec === undefined) {
+        held.set(mint, { entryPrice: entry, peakPrice: entry, buySlot: state.slot, stage: 0, added: false });
+      } else {
+        rec.entryPrice = entry;
       }
     }
     // Positions the harness flattened (curve complete / end of data) leave our map.
@@ -157,11 +172,19 @@ export function createStrategy() {
     }
 
     // --- exits first: free slots and cash before deciding new entries.
+    // A mint with a sell already in flight is left alone: the fill lands
+    // 2 slots after the decision, and re-sending the same sell on every
+    // batch until then only burns orders on rejections (v1 defect).
+    const selling = new Set<string>();
+    for (const p of state.pending.values()) {
+      if (p.order.side === 'sell') selling.add(p.order.mint);
+    }
     let free = state.freeCashLamports();
     for (const [mint, pos] of state.positions) {
       const rec = held.get(mint);
       const curve = state.curves.get(mint);
       if (rec === undefined || curve === undefined || curve.complete) continue;
+      if (selling.has(mint)) continue;
       const price = priceOf(curve);
       if (price === 0n || rec.entryPrice === 0n) continue;
       if (price > rec.peakPrice) rec.peakPrice = price;
@@ -195,6 +218,30 @@ export function createStrategy() {
           const tape = tapes.get(mint);
           if (tape !== undefined) tape.traded = true;
           held.delete(mint);
+        }
+        continue;
+      }
+
+      // --- pyramid: one add into a winner whose buyers are still in control.
+      if (!rec.added && rec.stage === 0 && atLeastPct(price, rec.entryPrice, ADD_GAIN_PCT)) {
+        const tape = tapes.get(mint);
+        const volume = tape === undefined ? 0n : tape.buyVol + tape.sellVol;
+        if (tape !== undefined && volume > 0n && (tape.buyVol * 100n) / volume >= BigInt(MIN_BUY_SHARE_PCT)) {
+          const cap = state.maxBuyLamports(mint);
+          if (cap >= MIN_BUY_LAMPORTS) {
+            const amount = cap < ADD_LAMPORTS ? cap : ADD_LAMPORTS;
+            if (orders.length < caps.max_orders_per_batch && free >= amount + txFee) {
+              const add: BuyInput = {
+                side: 'buy',
+                mint,
+                quote_lamports: amount,
+                max_slippage_bps: BUY_SLIPPAGE_BPS,
+              };
+              orders.push(add);
+              rec.added = true;
+              free -= amount + txFee;
+            }
+          }
         }
       }
     }
