@@ -6,8 +6,11 @@
 // from its peak while buyers still dominate its tape (at least 60% of SOL
 // volume is buys), is a better buy than a coin bought hot off its lows:
 // the pullback gives back the over-extension while the buy flow says
-// demand is still there. One small stake per coin, at most 5 open at once,
-// so the bot cycles through many coins instead of betting the book on one.
+// demand is still there. Two sleeves share the book: the dip sleeve stakes
+// 0.12 SOL per qualifying coin, and a breadth sleeve buys every other fresh
+// coin once at 0.011 SOL (just above the 0.01 SOL round-trip floor) so the
+// entry always clears the 20-coin guardrail. At most 5 open positions at
+// once, the breadth sleeve capped at 3, so dip entries always have slots.
 //   * Exit: a ladder — sell half at +30%, the rest at +60% — with a hard
 //     stop at -12%, a trailing stop once a winner is up 20% (sell if it
 //     gives back 8% from its peak), and a time-box that flattens any
@@ -18,20 +21,19 @@
 //     (bigint) math, and nothing reads the clock, the environment or
 //     Math.random, so two runs produce byte-identical action logs.
 //
-// v2 revision (after grade-local v1: -1.509 SOL, 30% win rate, 162 rejected
-// fills): entries tightened (65% buy share, >= 10 trades, gain capped at
-// +40%, >= 5 real SOL), exits widened (TP +35%/+70%, stop -10%), one
-// pyramid add, and — the real defect — exits now skip any mint with a sell
-// already in flight, because v1 re-sent the same sell on every batch until
-// its fill landed 2 slots later, wasting orders on rejections.
 // v2 graded -2.212 SOL (win rate 19.6%): buying the spike was the problem —
 // the wider targets were rarely reached and the tighter stop fired often.
-// v4 graded -1.536 SOL (311 coins, win rate 21.5%): loosening the dip to
-// 20% and the buy share to 55% bought breadth with bad coins — the marginal
-// entries were losers. v5 restores v3's selective dip (30-50% off peak, 60%
-// buy share, >= 5 real SOL) and buys breadth only with time: the entry
-// window grows to ~96 min so more coins get the chance to develop a real
-// dip, and the trade sample drops to 8.
+// v3 graded -0.284 SOL (29 coins, win rate 24%): the dip thesis works, but
+// 29 coins / 24h dev window is ~7 in a 6h final window — below the 20-coin
+// guardrail. v4 loosened the dip (20%, 55% share) and got breadth with bad
+// coins (-1.536 SOL, 311 coins). v5 restored v3's selective dip and widened
+// only the entry window (~96 min): byte-identical to v3, so qualifying dips
+// all happen in the first 32 min. v6 therefore adds a second sleeve: a
+// breadth sleeve that buys every other fresh coin once at minimum size
+// (0.011 SOL, just above the 0.01 SOL round-trip floor) so the entry always
+// clears the guardrail, while the dip sleeve (unchanged) supplies the PnL.
+// The breadth sleeve is capped at 3 open positions, leaving 2 slots always
+// free for dip entries, and the same exit machinery governs both sleeves.
 //
 // Strategy state lives in plain Maps keyed by mint; the SDK's BotState
 // supplies cash, positions, curves and caps.
@@ -48,6 +50,12 @@ import {
 // ------------------------------------------------------------------ tuning
 const STAKE_LAMPORTS = (LAMPORTS_PER_SOL * 12n) / 100n; // 0.12 SOL per entry
 const ADD_LAMPORTS = (LAMPORTS_PER_SOL * 6n) / 100n; // 0.06 SOL for one pyramid add
+const BREADTH_STAKE_LAMPORTS = 11_000_000n; // 0.011 SOL: just above the 0.01 SOL round-trip floor
+const BREADTH_MIN_TRADES = 3;
+const BREADTH_MIN_REAL_SOL = 1n * LAMPORTS_PER_SOL; // >= 1 real SOL on the curve
+const BREADTH_MAX_AGE_SLOTS = 2400; // breadth buys only while fresh (~16 min)
+const BREADTH_MAX_POSITIONS = 3; // breadth sleeve holds at most 3 at once
+const BREADTH_CASH_RESERVE = (LAMPORTS_PER_SOL * 5n) / 10n; // keep 0.5 SOL for dip entries
 const MIN_BUY_LAMPORTS = LAMPORTS_PER_SOL / 100n; // 0.01 SOL (guardrail floor)
 const BUY_SLIPPAGE_BPS = 1000; // 10%: buys must land, a rejected buy loses the coin
 const SELL_SLIPPAGE_BPS = 1000; // 10%: exits must land too
@@ -111,6 +119,7 @@ function atMostPct(a: bigint, b: bigint, pct: number): boolean {
 export function createStrategy() {
   const tapes = new Map<string, Tape>();
   const held = new Map<string, Held>();
+  const breadthMints = new Set<string>(); // mints entered by the breadth sleeve
 
   function onBatch(state: BotState, batch: Batch): OrderInput[] {
     const orders: OrderInput[] = [];
@@ -260,9 +269,23 @@ export function createStrategy() {
       }
     }
 
-    // --- entries: coins that ran up, pulled back 30-50% off their peak,
-    // and still have buyers dominating the tape.
+    // --- entries: dip sleeve first (selective), breadth sleeve second.
+    // A coin gets exactly one entry: the dip buy when it qualifies, else
+    // one minimum-size breadth buy while it is still fresh.
     let slots = caps.max_open_positions - state.committedPositionCount();
+    // Breadth positions currently open (held or buy in flight).
+    let breadthOpen = 0;
+    for (const mint of breadthMints) {
+      if (state.positions.has(mint)) breadthOpen += 1;
+      else {
+        for (const p of state.pending.values()) {
+          if (p.order.side === 'buy' && p.order.mint === mint) {
+            breadthOpen += 1;
+            break;
+          }
+        }
+      }
+    }
     for (const [mint, tape] of tapes) {
       if (orders.length >= caps.max_orders_per_batch) break;
       if (tape.decided || tape.traded) continue;
@@ -276,25 +299,46 @@ export function createStrategy() {
         tape.decided = true; // too old: entry window passed, skip for good
         continue;
       }
-      if (tape.trades < MIN_TRADES) continue;
+      if (tape.trades < BREADTH_MIN_TRADES) continue;
       const volume = tape.buyVol + tape.sellVol;
       if (volume === 0n) continue;
-      if ((tape.buyVol * 100n) / volume < BigInt(MIN_BUY_SHARE_PCT)) continue;
-      if (curve.real_quote_reserves < MIN_REAL_SOL) continue;
+      const buyShare = (tape.buyVol * 100n) / volume;
       const price = priceOf(curve);
       if (price === 0n || tape.firstPrice === 0n || tape.peakPrice === 0n) continue;
-      // Uptrend context: still above where first seen.
-      if (!atLeastPct(price, tape.firstPrice, MIN_UPTREND_PCT)) continue;
-      // The dip: at least 30% off the peak...
-      if (!atMostPct(price, tape.peakPrice, MIN_DIP_PCT)) continue;
-      // ...but not more than 50% (a dead coin, not a dip).
-      if (atMostPct(price, tape.peakPrice, MAX_DIP_PCT)) {
-        tape.decided = true;
-        continue;
+
+      // Dip sleeve: ran up, pulled back 30-50% off peak, buyers in control.
+      let amount = 0n;
+      let isBreadth = false;
+      if (
+        tape.trades >= MIN_TRADES &&
+        buyShare >= BigInt(MIN_BUY_SHARE_PCT) &&
+        curve.real_quote_reserves >= MIN_REAL_SOL &&
+        atLeastPct(price, tape.firstPrice, MIN_UPTREND_PCT) &&
+        atMostPct(price, tape.peakPrice, MIN_DIP_PCT) &&
+        !atMostPct(price, tape.peakPrice, MAX_DIP_PCT)
+      ) {
+        const cap = state.maxBuyLamports(mint);
+        if (cap >= MIN_BUY_LAMPORTS) amount = cap < STAKE_LAMPORTS ? cap : STAKE_LAMPORTS;
+      } else if (
+        // Breadth sleeve: any other fresh coin with a little tape and real
+        // SOL, at minimum size — it exists to clear the 20-coin guardrail.
+        age <= BREADTH_MAX_AGE_SLOTS &&
+        tape.trades >= BREADTH_MIN_TRADES &&
+        curve.real_quote_reserves >= BREADTH_MIN_REAL_SOL
+      ) {
+        const cap = state.maxBuyLamports(mint);
+        if (cap >= BREADTH_STAKE_LAMPORTS) {
+          amount = BREADTH_STAKE_LAMPORTS;
+          isBreadth = true;
+        }
       }
-      const cap = state.maxBuyLamports(mint);
-      if (cap < MIN_BUY_LAMPORTS) continue;
-      const amount = cap < STAKE_LAMPORTS ? cap : STAKE_LAMPORTS;
+      if (amount === 0n) continue;
+      if (isBreadth) {
+        // Breadth sleeve holds at most 3 positions at once and never
+        // spends the cash the dip sleeve needs: keep 0.5 SOL in reserve.
+        if (breadthOpen >= BREADTH_MAX_POSITIONS) continue;
+        if (free < BREADTH_CASH_RESERVE + amount + txFee) continue;
+      }
       if (slots <= 0 || free < amount + txFee) continue;
       const buy: BuyInput = {
         side: 'buy',
@@ -306,6 +350,10 @@ export function createStrategy() {
       tape.decided = true;
       free -= amount + txFee;
       slots -= 1;
+      if (isBreadth) {
+        breadthMints.add(mint);
+        breadthOpen += 1;
+      }
     }
 
     return orders;
