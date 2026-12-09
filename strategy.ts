@@ -26,11 +26,12 @@
 // its fill landed 2 slots later, wasting orders on rejections.
 // v2 graded -2.212 SOL (win rate 19.6%): buying the spike was the problem —
 // the wider targets were rarely reached and the tighter stop fired often.
-// v3 graded -0.284 SOL (win rate 24%, drawdown 4.9%) — far better than v1/v2,
-// but only 29 coins in the 24h dev window: at that rate a 6h final window
-// would trade ~7 coins and MISS the 20-coin guardrail. v4 loosens the dip
-// (20-60% off peak, no uptrend floor, 55% buy share, >= 3 real SOL, ~48 min
-// window) to buy breadth while keeping the dip thesis.
+// v4 graded -1.536 SOL (311 coins, win rate 21.5%): loosening the dip to
+// 20% and the buy share to 55% bought breadth with bad coins — the marginal
+// entries were losers. v5 restores v3's selective dip (30-50% off peak, 60%
+// buy share, >= 5 real SOL) and buys breadth only with time: the entry
+// window grows to ~96 min so more coins get the chance to develop a real
+// dip, and the trade sample drops to 8.
 //
 // Strategy state lives in plain Maps keyed by mint; the SDK's BotState
 // supplies cash, positions, curves and caps.
@@ -51,12 +52,13 @@ const MIN_BUY_LAMPORTS = LAMPORTS_PER_SOL / 100n; // 0.01 SOL (guardrail floor)
 const BUY_SLIPPAGE_BPS = 1000; // 10%: buys must land, a rejected buy loses the coin
 const SELL_SLIPPAGE_BPS = 1000; // 10%: exits must land too
 
-const MIN_TRADES = 10; // tape needs a minimum sample before we trust it
-const MIN_BUY_SHARE_PCT = 55; // buys must be >= 55% of SOL volume
-const MIN_DIP_PCT = 20; // price pulled back >= 20% from its observed peak
-const MAX_DIP_PCT = 60; // ... but not more than 60% (not a dead coin)
-const MIN_REAL_SOL = 3n * LAMPORTS_PER_SOL; // curve must hold >= 3 real SOL
-const MAX_ENTRY_AGE_SLOTS = 7200; // decide within ~48 min of first sight
+const MIN_TRADES = 8; // tape needs a minimum sample before we trust it
+const MIN_BUY_SHARE_PCT = 60; // buys must be >= 60% of SOL volume
+const MIN_DIP_PCT = 30; // price pulled back >= 30% from its observed peak
+const MAX_DIP_PCT = 50; // ... but not more than 50% (not a dead coin)
+const MIN_UPTREND_PCT = 5; // ... while still >= 5% above where first seen
+const MIN_REAL_SOL = 5n * LAMPORTS_PER_SOL; // curve must hold >= 5 real SOL
+const MAX_ENTRY_AGE_SLOTS = 14400; // decide within ~96 min of first sight
 const MAX_HOLD_SLOTS = 10800; // flatten after ~72 min no matter what
 
 const TP_HALF_PCT = 30; // sell half the position here
@@ -281,7 +283,9 @@ export function createStrategy() {
       if (curve.real_quote_reserves < MIN_REAL_SOL) continue;
       const price = priceOf(curve);
       if (price === 0n || tape.firstPrice === 0n || tape.peakPrice === 0n) continue;
-      // The dip: at least 20% off the peak...
+      // Uptrend context: still above where first seen.
+      if (!atLeastPct(price, tape.firstPrice, MIN_UPTREND_PCT)) continue;
+      // The dip: at least 30% off the peak...
       if (!atMostPct(price, tape.peakPrice, MIN_DIP_PCT)) continue;
       // ...but not more than 50% (a dead coin, not a dip).
       if (atMostPct(price, tape.peakPrice, MAX_DIP_PCT)) {
