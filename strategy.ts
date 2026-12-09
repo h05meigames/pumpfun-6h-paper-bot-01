@@ -34,6 +34,12 @@
 // clears the guardrail, while the dip sleeve (unchanged) supplies the PnL.
 // The breadth sleeve is capped at 3 open positions, leaving 2 slots always
 // free for dip entries, and the same exit machinery governs both sleeves.
+// v6 graded -1.412 SOL (519 coins, win rate 13.7%): the breadth sleeve
+// cleared the guardrail but bled — random fresh coins held up to 72 min lose
+// far more than 0.011 SOL each. v7 keeps the breadth sleeve but makes it
+// cheap: fast exits only (+10% take, -6% stop, ~12 min time-box, no
+// pyramid), capped at 60 entries per run, so its worst-case drag is bounded
+// while the dip sleeve (unchanged) supplies the PnL.
 //
 // Strategy state lives in plain Maps keyed by mint; the SDK's BotState
 // supplies cash, positions, curves and caps.
@@ -56,6 +62,10 @@ const BREADTH_MIN_REAL_SOL = 1n * LAMPORTS_PER_SOL; // >= 1 real SOL on the curv
 const BREADTH_MAX_AGE_SLOTS = 2400; // breadth buys only while fresh (~16 min)
 const BREADTH_MAX_POSITIONS = 3; // breadth sleeve holds at most 3 at once
 const BREADTH_CASH_RESERVE = (LAMPORTS_PER_SOL * 5n) / 10n; // keep 0.5 SOL for dip entries
+const BREADTH_MAX_BUYS = 60; // breadth sleeve stops after 60 entries per run
+const BREADTH_TP_PCT = 10; // breadth: sell all at +10%
+const BREADTH_STOP_PCT = 6; // breadth: hard stop at -6%
+const BREADTH_MAX_HOLD_SLOTS = 1800; // breadth: flatten after ~12 min
 const MIN_BUY_LAMPORTS = LAMPORTS_PER_SOL / 100n; // 0.01 SOL (guardrail floor)
 const BUY_SLIPPAGE_BPS = 1000; // 10%: buys must land, a rejected buy loses the coin
 const SELL_SLIPPAGE_BPS = 1000; // 10%: exits must land too
@@ -97,6 +107,7 @@ interface Held {
   buySlot: number; // slot the position first appeared
   stage: number; // 0 = whole, 1 = half sold at TP_HALF
   added: boolean; // pyramid add already sent for this position
+  breadth: boolean; // breadth-sleeve position: fast exits, no pyramid
 }
 
 /** Scaled price of a curve: virtual SOL per virtual token. 0n when unpriced. */
@@ -120,6 +131,7 @@ export function createStrategy() {
   const tapes = new Map<string, Tape>();
   const held = new Map<string, Held>();
   const breadthMints = new Set<string>(); // mints entered by the breadth sleeve
+  let breadthBuys = 0; // breadth entries sent this run (capped)
 
   function onBatch(state: BotState, batch: Batch): OrderInput[] {
     const orders: OrderInput[] = [];
@@ -180,7 +192,14 @@ export function createStrategy() {
       const entry = tokens > 0n ? (cost * PRICE_SCALE) / tokens : 0n;
       const rec = held.get(mint);
       if (rec === undefined) {
-        held.set(mint, { entryPrice: entry, peakPrice: entry, buySlot: state.slot, stage: 0, added: false });
+        held.set(mint, {
+          entryPrice: entry,
+          peakPrice: entry,
+          buySlot: state.slot,
+          stage: 0,
+          added: false,
+          breadth: breadthMints.has(mint),
+        });
       } else {
         rec.entryPrice = entry;
       }
@@ -213,7 +232,17 @@ export function createStrategy() {
       if (price > rec.peakPrice) rec.peakPrice = price;
 
       let sellTokens = 0n;
-      if (atMostPct(price, rec.entryPrice, STOP_PCT)) {
+      if (rec.breadth) {
+        // Breadth sleeve: fast exits only — a random fresh coin bleeds if
+        // held, so take +10% or cut at -6%, and never hold past ~12 min.
+        if (
+          atMostPct(price, rec.entryPrice, BREADTH_STOP_PCT) ||
+          atLeastPct(price, rec.entryPrice, BREADTH_TP_PCT) ||
+          state.slot - rec.buySlot > BREADTH_MAX_HOLD_SLOTS
+        ) {
+          sellTokens = pos.token_amount;
+        }
+      } else if (atMostPct(price, rec.entryPrice, STOP_PCT)) {
         sellTokens = pos.token_amount; // hard stop: out entirely
       } else if (rec.stage === 0 && atLeastPct(price, rec.entryPrice, TP_HALF_PCT)) {
         sellTokens = pos.token_amount / 2n; // first rung: bank half
@@ -245,8 +274,9 @@ export function createStrategy() {
         continue;
       }
 
-      // --- pyramid: one add into a winner whose buyers are still in control.
-      if (!rec.added && rec.stage === 0 && atLeastPct(price, rec.entryPrice, ADD_GAIN_PCT)) {
+      // --- pyramid: one add into a dip winner whose buyers are still in control.
+      // Breadth positions never pyramid.
+      if (!rec.breadth && !rec.added && rec.stage === 0 && atLeastPct(price, rec.entryPrice, ADD_GAIN_PCT)) {
         const tape = tapes.get(mint);
         const volume = tape === undefined ? 0n : tape.buyVol + tape.sellVol;
         if (tape !== undefined && volume > 0n && (tape.buyVol * 100n) / volume >= BigInt(MIN_BUY_SHARE_PCT)) {
@@ -334,9 +364,10 @@ export function createStrategy() {
       }
       if (amount === 0n) continue;
       if (isBreadth) {
-        // Breadth sleeve holds at most 3 positions at once and never
-        // spends the cash the dip sleeve needs: keep 0.5 SOL in reserve.
+        // Breadth sleeve holds at most 3 positions at once, stops after 60
+        // entries per run, and never spends the cash the dip sleeve needs.
         if (breadthOpen >= BREADTH_MAX_POSITIONS) continue;
+        if (breadthBuys >= BREADTH_MAX_BUYS) continue;
         if (free < BREADTH_CASH_RESERVE + amount + txFee) continue;
       }
       if (slots <= 0 || free < amount + txFee) continue;
@@ -353,6 +384,7 @@ export function createStrategy() {
       if (isBreadth) {
         breadthMints.add(mint);
         breadthOpen += 1;
+        breadthBuys += 1;
       }
     }
 
